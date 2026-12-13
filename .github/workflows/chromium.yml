@@ -1,0 +1,44 @@
+name: Build Chromium (unentitled Blink)
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "content_shell (small, first test) or chrome"
+        type: choice
+        options: [content_shell, chrome]
+        default: content_shell
+      environment:
+        description: "device (IPA) or simulator"
+        type: choice
+        options: [device, simulator]
+        default: device
+
+jobs:
+  build:
+    # GitHub-hosted macOS runners only have ~14 GB of disk, so this needs a
+    # self-hosted Mac (the Hackintosh) registered with the "macOS" label.
+    runs-on: [self-hosted, macOS]
+    # The first build can take most of a day; later ones are incremental.
+    timeout-minutes: 2880
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        env:
+          # Keep the checkout outside the job workspace so it is reused.
+          CHROMIUM_DIR: ${{ github.workspace }}/../../chromium
+        run: bash scripts/build_chromium.sh "${{ inputs.target }}" "${{ inputs.environment }}"
+
+      - name: Collect IPA
+        if: inputs.environment == 'device'
+        run: |
+          mkdir -p artifact
+          cp "${{ github.workspace }}"/../../chromium/src/out/unentitled-device/*-unentitled.ipa artifact/
+
+      - uses: actions/upload-artifact@v4
+        if: inputs.environment == 'device'
+        with:
+          name: ${{ inputs.target }}-unentitled-ipa
+          path: artifact/*.ipa
+          if-no-files-found: error

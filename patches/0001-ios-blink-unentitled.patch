@@ -1,0 +1,547 @@
+diff --git a/build/BUILD.gn b/build/BUILD.gn
+index 3de207593..f8ff6591c 100644
+--- a/build/BUILD.gn
++++ b/build/BUILD.gn
+@@ -7,6 +7,7 @@ import("//build/config/cast.gni")
+ import("//build/config/chrome_build.gni")
+ import("//build/config/chromeos/args.gni")
+ import("//build/config/features.gni")
++import("//build/config/ios/blink_unentitled.gni")
+ import("//build/config/python.gni")
+ import("//build/util/process_version.gni")
+ import("//build_overrides/build.gni")
+@@ -59,7 +60,10 @@ buildflag_header("branding_buildflags") {
+ 
+ buildflag_header("blink_buildflags") {
+   header = "blink_buildflags.h"
+-  flags = [ "USE_BLINK=$use_blink" ]
++  flags = [
++    "USE_BLINK=$use_blink",
++    "IOS_BLINK_UNENTITLED=$ios_blink_unentitled_build",
++  ]
+ }
+ 
+ buildflag_header("chromecast_buildflags") {
+diff --git a/build/config/ios/blink_unentitled.gni b/build/config/ios/blink_unentitled.gni
+new file mode 100644
+index 000000000..bc8fec77a
+--- /dev/null
++++ b/build/config/ios/blink_unentitled.gni
+@@ -0,0 +1,25 @@
++# Copyright 2026 The Chromium Authors
++# Use of this source code is governed by a BSD-style license that can be
++# found in the LICENSE file.
++
++import("//build/config/apple/mobile_config.gni")
++import("//build/config/features.gni")
++
++declare_args() {
++  # Builds the Blink-on-iOS app so that it runs without the restricted
++  # BrowserEngineKit entitlements (com.apple.developer.web-browser-engine.*
++  # and com.apple.developer.cs.allow-jit), for sideloaded installs:
++  #  - renderer, GPU, network and utility code run in the browser process
++  #    (--single-process) and V8 runs with --jitless;
++  #  - compositor frames reach the screen as IOSurfaces instead of through
++  #    BELayerHierarchy;
++  #  - the BrowserEngineKit app extensions are not built.
++  # Only has an effect with is_ios, use_blink and target_platform="iphoneos".
++  ios_blink_unentitled = false
++}
++
++# Effective value for the current toolchain. args.gn applies to every
++# toolchain (including the macOS host toolchain), so the raw arg must not be
++# used directly.
++ios_blink_unentitled_build = ios_blink_unentitled && is_ios && use_blink &&
++                             target_platform == "iphoneos"
+diff --git a/content/app/BUILD.gn b/content/app/BUILD.gn
+index 7cc88f005..a3e518b0e 100644
+--- a/content/app/BUILD.gn
++++ b/content/app/BUILD.gn
+@@ -14,6 +14,7 @@ extra_configs = [
+ content_app_deps = [
+   "//base",
+   "//base:i18n",
++  "//build:blink_buildflags",
+   "//content:export",
+   "//content:sandbox_helper_win",
+   "//content/public/common:common_sources",
+diff --git a/content/app/content_main.cc b/content/app/content_main.cc
+index 53ad96889..0723ed71e 100644
+--- a/content/app/content_main.cc
++++ b/content/app/content_main.cc
+@@ -6,6 +6,7 @@
+ 
+ #include <memory>
+ #include <optional>
++#include <string>
+ 
+ #include "base/allocator/partition_alloc_support.h"
+ #include "base/at_exit.h"
+@@ -34,6 +35,7 @@
+ #include "base/trace_event/trace_config.h"
+ #include "base/trace_event/trace_event.h"
+ #include "base/trace_event/trace_session_observer.h"
++#include "build/blink_buildflags.h"
+ #include "build/build_config.h"
+ #include "components/embedder_support/switches.h"
+ #include "content/app/content_main_runner_impl.h"
+@@ -289,7 +291,23 @@ NO_STACK_PROTECTOR int RunContentProcess(
+     // keys.
+     command_line->AppendSwitch(switches::kEnableSpatialNavigation);
+ #endif
+-#endif
++
++#if BUILDFLAG(IOS_BLINK_UNENTITLED)
++    // Without BrowserEngineKit entitlements the app can't spawn child
++    // processes, so the renderer, GPU, network and utility code run on
++    // threads in this process.
++    command_line->AppendSwitch(switches::kSingleProcess);
++
++    // Without com.apple.developer.cs.allow-jit, V8 can't map executable
++    // memory, so run it as an interpreter. In single-process mode the
++    // renderer reads V8 flags from this (the browser) command line.
++    // Same value as blink::switches::kJavaScriptFlags.
++    constexpr char kJavaScriptFlags[] = "js-flags";
++    std::string js_flags = command_line->GetSwitchValueASCII(kJavaScriptFlags);
++    js_flags = js_flags.empty() ? "--jitless" : js_flags + ",--jitless";
++    command_line->AppendSwitchASCII(kJavaScriptFlags, js_flags);
++#endif  // BUILDFLAG(IOS_BLINK_UNENTITLED)
++#endif  // BUILDFLAG(IS_IOS)
+ 
+ #if (BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX)) && !defined(COMPONENT_BUILD)
+     base::subtle::EnableFDOwnershipEnforcement(true);
+diff --git a/content/browser/BUILD.gn b/content/browser/BUILD.gn
+index 68b8d0a4e..72dc437a8 100644
+--- a/content/browser/BUILD.gn
++++ b/content/browser/BUILD.gn
+@@ -2878,6 +2878,7 @@ source_set("browser") {
+ 
+     frameworks += [ "IOSurface.framework" ]
+     deps += [
++      "//build:blink_buildflags",
+       "//build:ios_buildflags",
+       "//components/strings",
+       "//ui/accelerated_widget_mac",
+diff --git a/content/browser/child_process_launcher_helper_ios.mm b/content/browser/child_process_launcher_helper_ios.mm
+index de727af5f..c640b015e 100644
+--- a/content/browser/child_process_launcher_helper_ios.mm
++++ b/content/browser/child_process_launcher_helper_ios.mm
+@@ -18,6 +18,7 @@
+ #include "base/path_service.h"
+ #include "base/strings/sys_string_conversions.h"
+ #include "base/threading/platform_thread.h"
++#include "build/blink_buildflags.h"
+ #include "content/browser/child_process_launcher.h"
+ #include "content/browser/child_process_launcher_helper_posix.h"
+ #include "content/public/browser/child_process_launcher_utils.h"
+@@ -208,6 +209,12 @@ ChildProcessLauncherHelper::LaunchProcessOnLauncherThread(
+     bool* is_synchronous_launch,
+     int* launch_result) {
+   CHECK(options, base::NotFatalUntil::M160);
++#if BUILDFLAG(IOS_BLINK_UNENTITLED)
++  // Everything must run in-process (--single-process). Launching a
++  // BrowserEngineKit process needs entitlements this build does not have.
++  NOTREACHED() << "Unentitled build tried to launch a child process of type '"
++               << GetProcessType() << "'. It must run in-process.";
++#else
+   *is_synchronous_launch = false;
+   rendezvous_server_ = std::make_unique<base::MachPortRendezvousServerIOS>(
+       options->mach_ports_for_rendezvous);
+@@ -277,6 +284,7 @@ ChildProcessLauncherHelper::LaunchProcessOnLauncherThread(
+   }
+   AddRef();
+   return Process();
++#endif  // BUILDFLAG(IOS_BLINK_UNENTITLED)
+ }
+ 
+ void ChildProcessLauncherHelper::OnChildProcessStarted(
+@@ -333,6 +341,7 @@ void ChildProcessLauncherHelper::OnChildProcessStarted(
+               base::BindOnce(
+                   [](gpu::SurfaceHandle view_handle,
+                      xpc_object_t ca_layer_handle) {
++#if !BUILDFLAG(IOS_BLINK_UNENTITLED)
+                     NSError* error = nullptr;
+                     BELayerHierarchyHandle* be_handle = [BELayerHierarchyHandle
+                         handleWithXPCRepresentation:ca_layer_handle
+@@ -342,6 +351,7 @@ void ChildProcessLauncherHelper::OnChildProcessStarted(
+                     if (sink) {
+                       sink.handle = be_handle;
+                     }
++#endif
+                   },
+                   view_handle, ca_layer_handle));
+         }
+diff --git a/content/browser/renderer_host/render_widget_host_view_ios.h b/content/browser/renderer_host/render_widget_host_view_ios.h
+index a5b9eb5f8..3f262241d 100644
+--- a/content/browser/renderer_host/render_widget_host_view_ios.h
++++ b/content/browser/renderer_host/render_widget_host_view_ios.h
+@@ -12,6 +12,7 @@
+ #include "base/memory/scoped_refptr.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/time/time.h"
++#include "build/blink_buildflags.h"
+ #include "build/ios_buildflags.h"
+ #include "components/viz/common/surfaces/surface_id.h"
+ #include "content/browser/renderer_host/browser_compositor_ios.h"
+@@ -26,6 +27,9 @@
+ 
+ namespace ui {
+ enum class DomCode : uint32_t;
++#if BUILDFLAG(IOS_BLINK_UNENTITLED)
++class DisplayCALayerTree;
++#endif
+ }  // namespace ui
+ 
+ namespace content {
+@@ -314,6 +318,11 @@ class CONTENT_EXPORT RenderWidgetHostViewIOS
+ 
+   std::unique_ptr<BrowserCompositorIOS> browser_compositor_;
+   std::unique_ptr<UIViewHolder> ui_view_;
++#if BUILDFLAG(IOS_BLINK_UNENTITLED)
++  // Displays the IOSurface frames the in-process GPU sends via
++  // UpdateCALayerTree(). Entitled builds host a BELayerHierarchy instead.
++  std::unique_ptr<ui::DisplayCALayerTree> unentitled_display_tree_;
++#endif
+   base::WeakPtrFactory<RenderWidgetHostViewIOS> weak_factory_{this};
+ };
+ 
+diff --git a/content/browser/renderer_host/render_widget_host_view_ios.mm b/content/browser/renderer_host/render_widget_host_view_ios.mm
+index 1ed4b3795..465a613f0 100644
+--- a/content/browser/renderer_host/render_widget_host_view_ios.mm
++++ b/content/browser/renderer_host/render_widget_host_view_ios.mm
+@@ -105,6 +105,10 @@ RenderWidgetHostViewIOS::RenderWidgetHostViewIOS(RenderWidgetHost* widget)
+   ui_view_ = std::make_unique<UIViewHolder>();
+   ui_view_->view_ =
+       [[RenderWidgetUIView alloc] initWithWidget:weak_factory_.GetWeakPtr()];
++#if BUILDFLAG(IOS_BLINK_UNENTITLED)
++  unentitled_display_tree_ =
++      std::make_unique<ui::DisplayCALayerTree>([ui_view_->view_ layer]);
++#endif
+ 
+   auto* screen = display::Screen::Get();
+   screen_infos_ =
+@@ -501,7 +505,13 @@ void RenderWidgetHostViewIOS::OnSynchronizedDisplayPropertiesChanged(
+ }
+ 
+ void RenderWidgetHostViewIOS::UpdateCALayerTree(
+-    gfx::CALayerParams ca_layer_params) {}
++    gfx::CALayerParams ca_layer_params) {
++#if BUILDFLAG(IOS_BLINK_UNENTITLED)
++  if (unentitled_display_tree_) {
++    unentitled_display_tree_->UpdateCALayerTree(std::move(ca_layer_params));
++  }
++#endif
++}
+ 
+ void RenderWidgetHostViewIOS::OnOldViewDidNavigatePreCommit() {
+   CHECK(browser_compositor_) << "Shouldn't be called during destruction!";
+diff --git a/content/shell/BUILD.gn b/content/shell/BUILD.gn
+index 3a19c6058..d07d50ebe 100644
+--- a/content/shell/BUILD.gn
++++ b/content/shell/BUILD.gn
+@@ -34,9 +34,10 @@ if (is_android) {
+ } else if (is_ios) {
+   import("//build/config/apple/mobile_config.gni")
+   import("//build/config/apple/swift_source_set.gni")
++  import("//build/config/ios/blink_unentitled.gni")
+   import("//build/config/ios/ios_app_ipa.gni")
+ 
+-  if (target_platform == "iphoneos") {
++  if (target_platform == "iphoneos" && !ios_blink_unentitled_build) {
+     import("//content/shell/app/ios/extensions.gni")
+   }
+ }
+@@ -664,7 +665,7 @@ if (is_android) {
+ 
+     # Path to an entitlements file used in ios_content_shell. Can be overridden
+     # to provide an alternative.
+-    if (target_platform == "iphoneos") {
++    if (target_platform == "iphoneos" && !ios_blink_unentitled_build) {
+       ios_content_shell_entitlements_path =
+           "//content/app/ios/appex/app.entitlements"
+     } else {
+@@ -690,7 +691,7 @@ if (is_android) {
+ 
+     deps = [ ":content_shell_framework+link" ]
+ 
+-    if (target_platform == "iphoneos") {
++    if (target_platform == "iphoneos" && !ios_blink_unentitled_build) {
+       deps += [
+         ":content_process_bundle",
+         ":gpu_process_bundle",
+@@ -732,7 +733,7 @@ if (is_android) {
+     info_plist = "app/ios/ios-app.plist"
+   }
+ 
+-  if (target_platform == "iphoneos") {
++  if (target_platform == "iphoneos" && !ios_blink_unentitled_build) {
+     browserkit_extension("gpu_process") {
+       testonly = true
+       bundle_identifier = ios_gpu_process_bundle_identifier
+diff --git a/gpu/ipc/service/BUILD.gn b/gpu/ipc/service/BUILD.gn
+index bb3b095e8..e8c250d0a 100644
+--- a/gpu/ipc/service/BUILD.gn
++++ b/gpu/ipc/service/BUILD.gn
+@@ -72,6 +72,7 @@ component("service") {
+     "//url",
+   ]
+   deps = [
++    "//build:blink_buildflags",
+     "//build:chromeos_buildflags",
+ 
+     # crbug.com/799267: crash_key needs to be added explicitly for Windows and
+diff --git a/gpu/ipc/service/image_transport_surface_overlay_mac.h b/gpu/ipc/service/image_transport_surface_overlay_mac.h
+index 6ea6c1130..c35116dfa 100644
+--- a/gpu/ipc/service/image_transport_surface_overlay_mac.h
++++ b/gpu/ipc/service/image_transport_surface_overlay_mac.h
+@@ -8,6 +8,8 @@
+ #include <vector>
+ 
+ #include "base/memory/weak_ptr.h"
++#include "build/blink_buildflags.h"
++#include "build/build_config.h"
+ #include "gpu/ipc/service/command_buffer_stub.h"
+ #include "gpu/ipc/service/image_transport_surface.h"
+ #include "ui/gfx/ca_layer_result.h"
+@@ -23,7 +25,10 @@
+ #include "ui/display/types/display_constants.h"
+ #endif
+ 
+-#if BUILDFLAG(IS_IOS) && !BUILDFLAG(IS_IOS_TVOS)
++// The unentitled iOS build sends frames to the browser as IOSurfaces, so it
++// never creates a BELayerHierarchy.
++#if BUILDFLAG(IS_IOS) && !BUILDFLAG(IS_IOS_TVOS) && \
++    !BUILDFLAG(IOS_BLINK_UNENTITLED)
+ #include <BrowserEngineKit/BrowserEngineKit.h>
+ #endif
+ 
+@@ -113,7 +118,8 @@ class ImageTransportSurfaceOverlayMacEGL : public gl::Presenter {
+   base::TimeDelta frame_interval_;
+ #endif
+ 
+-#if BUILDFLAG(IS_IOS) && !BUILDFLAG(IS_IOS_TVOS)
++#if BUILDFLAG(IS_IOS) && !BUILDFLAG(IS_IOS_TVOS) && \
++    !BUILDFLAG(IOS_BLINK_UNENTITLED)
+   BELayerHierarchy* __strong layer_hierarchy_;
+ #endif
+ 
+diff --git a/gpu/ipc/service/image_transport_surface_overlay_mac.mm b/gpu/ipc/service/image_transport_surface_overlay_mac.mm
+index f9c1e0c20..ee7b7b0ee 100644
+--- a/gpu/ipc/service/image_transport_surface_overlay_mac.mm
++++ b/gpu/ipc/service/image_transport_surface_overlay_mac.mm
+@@ -32,7 +32,8 @@
+ #include "ui/gfx/switches.h"
+ #include "ui/gl/ca_renderer_layer_params.h"
+ 
+-#if BUILDFLAG(IS_IOS) && !BUILDFLAG(IS_IOS_TVOS)
++#if BUILDFLAG(IS_IOS) && !BUILDFLAG(IS_IOS_TVOS) && \
++    !BUILDFLAG(IOS_BLINK_UNENTITLED)
+ #include "gpu/ipc/common/ios/be_layer_hierarchy_transport.h"
+ #endif
+ 
+@@ -126,7 +127,8 @@ ImageTransportSurfaceOverlayMacEGL::ImageTransportSurfaceOverlayMacEGL(
+       !av_disabled_at_command_line, std::move(buffer_presented_callback),
+       std::move(gl_make_current_callback), GetMTLDevice(context_state));
+ 
+-#if BUILDFLAG(IS_IOS) && !BUILDFLAG(IS_IOS_TVOS)
++#if BUILDFLAG(IS_IOS) && !BUILDFLAG(IS_IOS_TVOS) && \
++    !BUILDFLAG(IOS_BLINK_UNENTITLED)
+   // The BELayerHierarchy needs to be created on a thread that supports
+   // libdispatch, so we proxy over to the main dispatch queue to do that.
+   CALayer* root_ca_layer = ca_layer_tree_coordinator_->root_ca_layer();
+@@ -164,7 +166,8 @@ ImageTransportSurfaceOverlayMacEGL::ImageTransportSurfaceOverlayMacEGL(
+ ImageTransportSurfaceOverlayMacEGL::~ImageTransportSurfaceOverlayMacEGL() {
+   ca_layer_tree_coordinator_.reset();
+ 
+-#if BUILDFLAG(IS_IOS) && !BUILDFLAG(IS_IOS_TVOS)
++#if BUILDFLAG(IS_IOS) && !BUILDFLAG(IS_IOS_TVOS) && \
++    !BUILDFLAG(IOS_BLINK_UNENTITLED)
+   // Capture and retain the BELayerHierarchy in a local __block var before
+   // dropping the member var ref. Do this before dispatch_async() to avoid a
+   // dealloc race between the block and the member var releasing the last ref.
+diff --git a/ios/chrome/app/BUILD.gn b/ios/chrome/app/BUILD.gn
+index 2ef1256b2..7793286b9 100644
+--- a/ios/chrome/app/BUILD.gn
++++ b/ios/chrome/app/BUILD.gn
+@@ -6,6 +6,7 @@ import("//build/apple/compile_entitlements.gni")
+ import("//build/apple/tweak_info_plist.gni")
+ import("//build/buildflag_header.gni")
+ import("//build/config/apple/mobile_config.gni")
++import("//build/config/ios/blink_unentitled.gni")
+ import("//build/config/ios/config.gni")
+ import("//build/config/ios/ios_sdk.gni")
+ import("//build/config/ios/rules.gni")
+@@ -477,7 +478,9 @@ compile_entitlements("entitlements") {
+   if (target_environment == "catalyst") {
+     entitlements_templates += [ "resources/Environment+Catalyst.entitlements" ]
+   }
+-  if (use_blink) {
++  # app.entitlements requests the restricted BrowserEngineKit host
++  # entitlements, which a sideloaded (unentitled) build can't be signed with.
++  if (use_blink && !ios_blink_unentitled_build) {
+     entitlements_templates += [ "//content/app/ios/appex/app.entitlements" ]
+   }
+   entitlements_templates += ios_chrome_enhanced_security_entitlements_templates
+diff --git a/ios/chrome/app/chrome_app.gni b/ios/chrome/app/chrome_app.gni
+index 7e4ffb5c4..68da4e466 100644
+--- a/ios/chrome/app/chrome_app.gni
++++ b/ios/chrome/app/chrome_app.gni
+@@ -5,6 +5,7 @@
+ import("//build/apple/compile_entitlements.gni")
+ import("//build/apple/tweak_info_plist.gni")
+ import("//build/config/apple/mobile_config.gni")
++import("//build/config/ios/blink_unentitled.gni")
+ import("//build/config/ios/rules.gni")
+ import("//build/ios/extension_bundle_data.gni")
+ import("//ios/build/chrome_build.gni")
+@@ -64,7 +65,7 @@ template("chrome_app") {
+     }
+   }
+ 
+-  if (use_blink) {
++  if (use_blink && !ios_blink_unentitled_build) {
+     template("browserkit_extension") {
+       _process_target = target_name
+       _outer_target = _target_name
+@@ -144,7 +145,9 @@ template("chrome_app") {
+       forward_variables_from(invoker, TESTONLY_AND_VISIBILITY)
+       bundle_identifier = "$ios_chromium_bundle_id.ContentProcessExtension"
+     }
++  }
+ 
++  if (use_blink) {
+     ios_app_bundle(_target_name) {
+       forward_variables_from(invoker,
+                              "*",
+@@ -162,14 +165,21 @@ template("chrome_app") {
+ 
+       deps = [
+         ":${_target_name}_framework+link",
+-        ":${target_name}_content_process_bundle",
+-        ":${target_name}_gpu_process_bundle",
+-        ":${target_name}_network_process_bundle",
+         "//ios/chrome/app:app_trampoline",
+         "//ios/chrome/app:early_partition_alloc_framework+bundle",
+         "//ios/chrome/app:early_partition_alloc_framework+link",
+       ]
+ 
++      # The unentitled build runs everything in-process, so it ships without
++      # the BrowserEngineKit helper extensions.
++      if (!ios_blink_unentitled_build) {
++        deps += [
++          ":${target_name}_content_process_bundle",
++          ":${target_name}_gpu_process_bundle",
++          ":${target_name}_network_process_bundle",
++        ]
++      }
++
+       bundle_deps += [
+         ":${_target_name}_framework+bundle",
+         "//ios/chrome/app:early_partition_alloc_framework+bundle",
+diff --git a/ui/accelerated_widget_mac/BUILD.gn b/ui/accelerated_widget_mac/BUILD.gn
+index 4b8ab883c..4d0b6c46b 100644
+--- a/ui/accelerated_widget_mac/BUILD.gn
++++ b/ui/accelerated_widget_mac/BUILD.gn
+@@ -3,6 +3,7 @@
+ # found in the LICENSE file.
+ 
+ import("//build/config/apple/mobile_config.gni")
++import("//build/config/ios/blink_unentitled.gni")
+ import("//testing/test.gni")
+ 
+ component("accelerated_widget_mac") {
+@@ -38,10 +39,14 @@ component("accelerated_widget_mac") {
+       "ca_layer_frame_sink_provider.mm",
+     ]
+ 
+-    if (target_platform == "iphoneos") {
++    if (target_platform == "iphoneos" && !ios_blink_unentitled_build) {
+       frameworks += [ "BrowserEngineKit.framework" ]
+     }
+ 
++    # ca_layer_frame_sink_provider.h includes blink_buildflags.h, so dependents
++    # need the generated header too.
++    public_deps = [ "//build:blink_buildflags" ]
++
+     # TODO(crbug.com/40031409): Fix code that adds exit-time destructors and
+     # enable the diagnostic by removing this line.
+     configs += [ "//build/config/compiler:no_exit_time_destructors" ]
+@@ -65,7 +70,8 @@ component("accelerated_widget_mac") {
+     configs += [ "//build/config/compiler:no_exit_time_destructors" ]
+   }
+ 
+-  if (is_mac || (is_ios && target_platform != "iphoneos")) {
++  if (is_mac || (is_ios && target_platform != "iphoneos") ||
++      ios_blink_unentitled_build) {
+     sources += [
+       "display_ca_layer_tree.h",
+       "display_ca_layer_tree.mm",
+diff --git a/ui/accelerated_widget_mac/ca_layer_frame_sink_provider.h b/ui/accelerated_widget_mac/ca_layer_frame_sink_provider.h
+index 27153aecc..634e7a941 100644
+--- a/ui/accelerated_widget_mac/ca_layer_frame_sink_provider.h
++++ b/ui/accelerated_widget_mac/ca_layer_frame_sink_provider.h
+@@ -7,18 +7,21 @@
+ 
+ #include <UIKit/UIKit.h>
+ 
++#include "build/blink_buildflags.h"
+ #include "build/build_config.h"
+ #include "ui/gfx/native_ui_types.h"
+ 
+-#if !BUILDFLAG(IS_IOS_TVOS)
++// The unentitled build (IOS_BLINK_UNENTITLED) displays frames as IOSurfaces in
++// a plain UIView, so it does not host a BELayerHierarchy.
++#if !BUILDFLAG(IS_IOS_TVOS) && !BUILDFLAG(IOS_BLINK_UNENTITLED)
+ #include <BrowserEngineKit/BrowserEngineKit.h>
+-#endif  // !BUILDFLAG(IS_IOS_TVOS)
++#endif
+ 
+ namespace ui {
+ class CALayerFrameSink;
+ }
+ 
+-#if !BUILDFLAG(IS_IOS_TVOS)
++#if !BUILDFLAG(IS_IOS_TVOS) && !BUILDFLAG(IOS_BLINK_UNENTITLED)
+ @interface CALayerFrameSinkProvider : BELayerHierarchyHostingView
+ #else
+ @interface CALayerFrameSinkProvider : UIView
+diff --git a/ui/base/cocoa/remote_layer_api.mm b/ui/base/cocoa/remote_layer_api.mm
+index 93e90c4eb..d1861498b 100644
+--- a/ui/base/cocoa/remote_layer_api.mm
++++ b/ui/base/cocoa/remote_layer_api.mm
+@@ -5,18 +5,27 @@
+ #include "ui/base/cocoa/remote_layer_api.h"
+ 
+ #include "base/feature_list.h"
++#include "build/blink_buildflags.h"
+ 
+ #include <objc/runtime.h>
+ 
+ namespace ui {
+ 
++#if !BUILDFLAG(IOS_BLINK_UNENTITLED)
+ namespace {
+ // Control use of cross-process CALayers to display content directly from the
+ // GPU process on Mac.
+ BASE_FEATURE(kRemoteCoreAnimationAPI, base::FEATURE_ENABLED_BY_DEFAULT);
+ }  // namespace
++#endif
+ 
+ bool RemoteLayerAPISupported() {
++#if BUILDFLAG(IOS_BLINK_UNENTITLED)
++  // Without BrowserEngineKit there is no way to host the GPU's CALayer tree
++  // in the browser view. Returning false makes viz composite each frame into
++  // a single IOSurface, which the browser view displays directly.
++  return false;
++#else
+   if (!base::FeatureList::IsEnabled(kRemoteCoreAnimationAPI))
+     return false;
+ 
+@@ -53,6 +62,7 @@ bool RemoteLayerAPISupported() {
+ 
+   // If everything is there, we should be able to use the API.
+   return true;
++#endif  // BUILDFLAG(IOS_BLINK_UNENTITLED)
+ }
+ 
+ }  // namespace

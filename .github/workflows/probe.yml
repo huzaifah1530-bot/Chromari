@@ -1,0 +1,29 @@
+name: Build BEProbe
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "probe/**"
+      - ".github/workflows/probe.yml"
+
+jobs:
+  build:
+    # Tiny app; the standard GitHub macOS runner is plenty.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show Xcode and SDK
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Build
+        run: bash probe/build.sh "$RUNNER_TEMP/probe"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BEProbe-ipa
+          path: ${{ runner.temp }}/probe/BEProbe.ipa
+          if-no-files-found: error
