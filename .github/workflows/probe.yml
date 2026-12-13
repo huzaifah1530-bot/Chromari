@@ -9,8 +9,9 @@ on:
 
 jobs:
   build:
-    # Tiny app; the standard GitHub macOS runner is plenty.
-    runs-on: macos-latest
+    # Tiny app; any GitHub macOS runner works. The Intel image is used because
+    # arm64 macOS runners have long queues; it still builds arm64 iOS apps.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
