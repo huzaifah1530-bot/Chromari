@@ -484,6 +484,35 @@ static const char* TypesInProtocol(Protocol* protocol, SEL selector) {
   return found;
 }
 
+// Same property set as Chromium's IOSExtendedTextInputTraits.
+API_AVAILABLE(ios(17.4))
+@interface ProbeTextInputTraits : NSObject <BEExtendedTextInputTraits>
+@property(nonatomic) UITextAutocapitalizationType autocapitalizationType;
+@property(nonatomic) UITextAutocorrectionType autocorrectionType;
+@property(nonatomic) UITextSpellCheckingType spellCheckingType;
+@property(nonatomic) UITextSmartQuotesType smartQuotesType;
+@property(nonatomic) UITextSmartDashesType smartDashesType;
+@property(nonatomic) UITextInlinePredictionType inlinePredictionType;
+@property(nonatomic) UIKeyboardType keyboardType;
+@property(nonatomic) UIKeyboardAppearance keyboardAppearance;
+@property(nonatomic) UIReturnKeyType returnKeyType;
+@property(nonatomic, getter=isSecureTextEntry) BOOL secureTextEntry;
+@property(nonatomic, getter=isSingleLineDocument) BOOL singleLineDocument;
+@property(nonatomic, getter=isTypingAdaptationEnabled)
+    BOOL typingAdaptationEnabled;
+@property(nonatomic, copy) UITextContentType textContentType;
+@property(nonatomic, copy) UITextInputPasswordRules* passwordRules;
+@property(nonatomic) UITextSmartInsertDeleteType smartInsertDeleteType;
+@property(nonatomic) BOOL enablesReturnKeyAutomatically;
+@property(nonatomic, strong) UIColor* insertionPointColor;
+@property(nonatomic, strong) UIColor* selectionHandleColor;
+@property(nonatomic, strong) UIColor* selectionHighlightColor;
+@end
+
+API_AVAILABLE(ios(17.4))
+@implementation ProbeTextInputTraits
+@end
+
 // Declared like Chromium's RenderWidgetUIView: <BETextInput, UITextInput>.
 API_AVAILABLE(ios(17.4))
 @interface ProbeBETextView : UIView <BETextInput, UITextInput>
@@ -498,6 +527,7 @@ API_AVAILABLE(ios(17.4))
   __weak id<UITextInputDelegate> _inputDelegate;
   UITextInputStringTokenizer* _tokenizer;
   NSDictionary* _markedTextStyle;
+  ProbeTextInputTraits* _traits;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -621,6 +651,35 @@ API_AVAILABLE(ios(17.4))
 }
 - (void)shiftKeyStateChangedFromState:(BEKeyModifierFlags)oldState
                               toState:(BEKeyModifierFlags)newState {
+}
+
+// These four were called in the BEProbe 2 run. The two context requests take
+// completion handlers that must be called, or the keyboard waits forever.
+// Each one answers the way Chromium's RenderWidgetUIView does.
+- (id<BEExtendedTextInputTraits>)extendedTextInputTraits {
+  if (!_traits) {
+    _traits = [[ProbeTextInputTraits alloc] init];
+    _traits.keyboardType = UIKeyboardTypeDefault;
+    _traits.returnKeyType = UIReturnKeyDefault;
+    _traits.autocorrectionType = UITextAutocorrectionTypeDefault;
+    _traits.insertionPointColor = UIColor.systemBlueColor;
+  }
+  return _traits;
+}
+- (void)requestTextContextForAutocorrectionWithCompletionHandler:
+    (void (^)(BETextDocumentContext* context))completionHandler {
+  ProbeLog(@"BETextInput: requestTextContextForAutocorrection -> nil");
+  completionHandler(nil);
+}
+- (void)requestDocumentContext:(BETextDocumentRequest*)request
+             completionHandler:
+                 (void (^)(BETextDocumentContext*))completionHandler {
+  ProbeLog(@"BETextInput: requestDocumentContext -> nil");
+  completionHandler(nil);
+}
+- (BOOL)textInteractionGesture:(BEGestureType)gestureType
+            shouldBeginAtPoint:(CGPoint)point {
+  return NO;
 }
 
 // UIKeyInput
@@ -842,7 +901,7 @@ API_AVAILABLE(ios(17.4))
 }
 
 - (void)runAll {
-  [gReport setString:@"BEProbe 2 report (paste this back to Kiro)\n\n"];
+  [gReport setString:@"BEProbe 3 report (paste this back to Kiro)\n\n"];
   ReportPreviousJitCrash();
   RunEnvironment();
   RunEntitlements();
