@@ -24,6 +24,7 @@ xcrun --sdk iphoneos clang \
   -Wall -Wno-protocol -Wno-objc-protocol-property-synthesis \
   -framework UIKit \
   -framework Foundation \
+  -framework CoreGraphics \
   -framework QuartzCore \
   -framework IOSurface \
   -framework Metal \
