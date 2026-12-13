@@ -1,4 +1,6 @@
-# Sideloaded Chromium (Blink) for iOS
+# Chromari
+
+A sideloaded iOS browser built on Chromium's Blink engine.
 
 Goal: Chromium's Blink engine on iPhone as a sideloaded app, without Apple's
 restricted BrowserEngineKit entitlements. Later: desktop Chrome extensions
