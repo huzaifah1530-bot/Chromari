@@ -35,8 +35,10 @@ xcrun --sdk iphoneos clang \
 cp Info.plist "$APP/Info.plist"
 plutil -convert binary1 "$APP/Info.plist"
 
-# Ad-hoc signature, no entitlements. Sideloaders replace it.
-codesign --force --sign - --timestamp=none "$APP"
+# Ad-hoc signature carrying the entitlements we want. Sideloaders re-sign;
+# most keep requested entitlements that the provisioning profile allows.
+codesign --force --sign - --timestamp=none \
+  --entitlements Probe.entitlements "$APP"
 
 (cd "$OUT" && zip -qry BEProbe.ipa Payload)
 echo "Built $OUT/BEProbe.ipa"

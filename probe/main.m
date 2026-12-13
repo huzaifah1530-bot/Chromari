@@ -14,6 +14,7 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
+#import <libkern/OSByteOrder.h>
 #import <libkern/OSCacheControl.h>
 #import <mach/mach.h>
 #import <mach/mach_error.h>
@@ -30,6 +31,7 @@
 // Private but exported by libsystem; used only to read our own flags.
 extern int csops(pid_t pid, unsigned int ops, void* useraddr, size_t usersize);
 #define PROBE_CS_OPS_STATUS 0
+#define PROBE_CS_OPS_ENTITLEMENTS_BLOB 7
 #define PROBE_CS_GET_TASK_ALLOW 0x00000004
 #define PROBE_CS_DEBUGGED 0x10000000
 
@@ -76,6 +78,50 @@ static void RunEnvironment(void) {
              (flags & PROBE_CS_DEBUGGED) ? @"YES (JIT may work)" : @"no");
   } else {
     ProbeLog(@"csops failed: %s", strerror(errno));
+  }
+}
+
+// Reads the entitlements the kernel actually sees for this process (after any
+// re-signing by the sideloading tool).
+static void RunEntitlements(void) {
+  ProbeLog(@"\n== Granted entitlements ==");
+  // A too-small buffer returns the blob header, which holds the total length.
+  uint8_t header[8] = {0};
+  csops(getpid(), PROBE_CS_OPS_ENTITLEMENTS_BLOB, header, sizeof(header));
+  uint32_t length_be = 0;
+  memcpy(&length_be, header + 4, sizeof(length_be));
+  uint32_t length = OSSwapBigToHostInt32(length_be);
+  if (length <= 8 || length > (1u << 20)) {
+    ProbeLog(@"no entitlements blob (length %u)", length);
+    return;
+  }
+  NSMutableData* blob = [NSMutableData dataWithLength:length];
+  if (csops(getpid(), PROBE_CS_OPS_ENTITLEMENTS_BLOB, blob.mutableBytes,
+            length) != 0) {
+    ProbeLog(@"reading entitlements failed: %s", strerror(errno));
+    return;
+  }
+  NSData* xml = [blob subdataWithRange:NSMakeRange(8, length - 8)];
+  NSError* error = nil;
+  id parsed = [NSPropertyListSerialization propertyListWithData:xml
+                                                        options:0
+                                                         format:NULL
+                                                          error:&error];
+  if (![parsed isKindOfClass:[NSDictionary class]]) {
+    ProbeLog(@"could not parse entitlements: %@", error.localizedDescription);
+    return;
+  }
+  NSDictionary* entitlements = parsed;
+  for (NSString* key in
+       [entitlements.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+    ProbeLog(@"  %@ = %@", key, entitlements[key]);
+  }
+  for (NSString* key in @[
+         @"com.apple.developer.kernel.extended-virtual-addressing",
+         @"com.apple.developer.kernel.increased-memory-limit"
+       ]) {
+    ProbeLog(@"%@: %@", key,
+             [entitlements[key] boolValue] ? @"GRANTED" : @"missing");
   }
 }
 
@@ -796,9 +842,10 @@ API_AVAILABLE(ios(17.4))
 }
 
 - (void)runAll {
-  [gReport setString:@"BEProbe 1 report (paste this back to Kiro)\n\n"];
+  [gReport setString:@"BEProbe 2 report (paste this back to Kiro)\n\n"];
   ReportPreviousJitCrash();
   RunEnvironment();
+  RunEntitlements();
   RunAddressSpace();
   RunJIT();
   for (CALayer* layer in [_surfaceHost.layer.sublayers copy]) {
